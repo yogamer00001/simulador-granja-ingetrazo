@@ -1,0 +1,898 @@
+import { IngeTrazoClient, mapProviderToStatus } from "../api/ingeTrazoClient";
+import {
+  CROP_SPECS,
+  WEATHER_CATALOG,
+  type CropInstance,
+  type CropType,
+  type FarmState,
+  type GridCoord,
+  type LandSector,
+  type LayerToggles,
+  type Point2D,
+  type TerrainCell,
+  type ToolMode,
+  type VisualEffectEvent,
+  type WeatherType,
+} from "../types/farm";
+
+export type StateListener = (state: FarmState) => void;
+export type EffectListener = (effect: VisualEffectEvent) => void;
+
+const WEATHER_CYCLE: WeatherType[] = ["sunny", "cloudy", "rainy", "sunny", "dry", "cloudy"];
+
+function createInitialSectors(): LandSector[] {
+  return [
+    {
+      id: "sector-nw",
+      name: "Manantial y Meseta Central",
+      description: "Terreno inicial con naciente de agua natural y suave pendiente.",
+      minGx: 0,
+      maxGx: 15,
+      minGy: 0,
+      maxGy: 15,
+      cost: 0,
+      unlocked: true,
+    },
+    {
+      id: "sector-ne",
+      name: "Ladera del Sol (Este)",
+      description: "Lomas orientadas al sol, excelentes para viñedos y girasoles.",
+      minGx: 16,
+      maxGx: 23,
+      minGy: 0,
+      maxGy: 15,
+      cost: 850,
+      unlocked: false,
+    },
+    {
+      id: "sector-sw",
+      name: "Vega Fértil (Sur)",
+      description: "Suelo aluvial de baja pendiente, ideal para trigo y tomate gourmet.",
+      minGx: 0,
+      maxGx: 15,
+      minGy: 16,
+      maxGy: 23,
+      cost: 1100,
+      unlocked: false,
+    },
+    {
+      id: "sector-se",
+      name: "Valle Bajo (Sureste)",
+      description: "Extensa planicie lista para gran irrigación gravitacional.",
+      minGx: 16,
+      maxGx: 23,
+      minGy: 16,
+      maxGy: 23,
+      cost: 1500,
+      unlocked: false,
+    },
+  ];
+}
+
+function createInitialSeedInventory(): Record<CropType, number> {
+  return {
+    wheat: 8,
+    corn: 4,
+    sunflower: 2,
+    vineyard: 2,
+    tomato: 1,
+  };
+}
+
+export class FarmStore {
+  private state: FarmState;
+  private listeners = new Set<StateListener>();
+  private effectListeners = new Set<EffectListener>();
+  private cellLookup = new Map<string, TerrainCell>();
+  private tickAccumulator = 0;
+  private toastSeq = 1;
+  private effectSeq = 1;
+  private lastWeatherDay = 1;
+
+  constructor(private readonly client: IngeTrazoClient) {
+    this.state = {
+      terrain: null,
+      parcels: [],
+      canals: [],
+      roads: [],
+      crops: new Map(),
+      seedInventory: createInitialSeedInventory(),
+      sectors: createInitialSectors(),
+      budget: 2500,
+      totalRevenue: 0,
+      harvestCount: 0,
+      day: 1,
+      weather: "sunny",
+      simSpeed: 1,
+      activeTool: "parcel",
+      selectedCrop: "wheat",
+      targetElevationM: 14.0,
+      draftPoints: [],
+      hoveredCell: null,
+      hoveredWorld: null,
+      layers: {
+        contours: true,
+        slopeMap: false,
+        irrigation: true,
+      },
+      activeModal: "none",
+      reportExpanded: true,
+      connectionStatus: "connecting",
+      isCalculating: false,
+      calculatingLabel: "",
+      lastReport: null,
+      toasts: [],
+    };
+  }
+
+  getState(): FarmState {
+    return this.state;
+  }
+
+  subscribe(listener: StateListener): () => void {
+    this.listeners.add(listener);
+    listener(this.state);
+    return () => this.listeners.delete(listener);
+  }
+
+  onVisualEffect(listener: EffectListener): () => void {
+    this.effectListeners.add(listener);
+    return () => this.effectListeners.delete(listener);
+  }
+
+  private emit(): void {
+    for (const listener of this.listeners) {
+      listener(this.state);
+    }
+  }
+
+  private emitEffect(
+    kind: VisualEffectEvent["kind"],
+    cells: GridCoord[],
+    text?: string,
+    color?: number
+  ): void {
+    const evt: VisualEffectEvent = {
+      id: this.effectSeq++,
+      kind,
+      cells,
+      text,
+      color,
+    };
+    for (const listener of this.effectListeners) {
+      listener(evt);
+    }
+  }
+
+  private rebuildCellLookup(): void {
+    this.cellLookup.clear();
+    if (!this.state.terrain) return;
+    for (const cell of this.state.terrain.cells) {
+      this.cellLookup.set(`${cell.gx},${cell.gy}`, cell);
+    }
+  }
+
+  getCell(gx: number, gy: number): TerrainCell | null {
+    return this.cellLookup.get(`${gx},${gy}`) ?? null;
+  }
+
+  isCellUnlocked(gx: number, gy: number): boolean {
+    const sector = this.state.sectors.find(
+      (s) => gx >= s.minGx && gx <= s.maxGx && gy >= s.minGy && gy <= s.maxGy
+    );
+    return sector ? sector.unlocked : false;
+  }
+
+  getSectorForCell(gx: number, gy: number): LandSector | null {
+    return (
+      this.state.sectors.find(
+        (s) => gx >= s.minGx && gx <= s.maxGx && gy >= s.minGy && gy <= s.maxGy
+      ) ?? null
+    );
+  }
+
+  private areWorldPointsUnlocked(pts: Point2D[]): boolean {
+    const cellSize = this.state.terrain?.cell_size_m ?? 10;
+    for (const pt of pts) {
+      const gx = Math.max(0, Math.min(23, Math.floor(pt.x / cellSize)));
+      const gy = Math.max(0, Math.min(23, Math.floor(pt.y / cellSize)));
+      if (!this.isCellUnlocked(gx, gy)) return false;
+    }
+    return true;
+  }
+
+  pushToast(level: "info" | "success" | "warning" | "error", text: string): void {
+    const id = `toast-${this.toastSeq++}`;
+    this.state.toasts = [...this.state.toasts.slice(-3), { id, level, text }];
+    this.emit();
+    setTimeout(() => {
+      this.state.toasts = this.state.toasts.filter((t) => t.id !== id);
+      this.emit();
+    }, 4200);
+  }
+
+  setTool(tool: ToolMode): void {
+    this.state.activeTool = tool;
+    this.state.draftPoints = [];
+    this.emit();
+  }
+
+  setSelectedCrop(crop: CropType): void {
+    this.state.selectedCrop = crop;
+    this.emit();
+  }
+
+  setTargetElevation(elev: number): void {
+    this.state.targetElevationM = Number(elev.toFixed(1));
+    this.emit();
+  }
+
+  setSimSpeed(speed: 0 | 1 | 2): void {
+    this.state.simSpeed = speed;
+    this.emit();
+  }
+
+  setModal(modal: "none" | "shop" | "expand"): void {
+    this.state.activeModal = this.state.activeModal === modal ? "none" : modal;
+    this.emit();
+  }
+
+  toggleReport(): void {
+    this.state.reportExpanded = !this.state.reportExpanded;
+    this.emit();
+  }
+
+  toggleLayer(layer: keyof LayerToggles): void {
+    this.state.layers = {
+      ...this.state.layers,
+      [layer]: !this.state.layers[layer],
+    };
+    this.emit();
+  }
+
+  setHover(cell: TerrainCell | null, world: Point2D | null): void {
+    if (
+      this.state.hoveredCell?.gx === cell?.gx &&
+      this.state.hoveredCell?.gy === cell?.gy &&
+      this.state.hoveredWorld?.x === world?.x &&
+      this.state.hoveredWorld?.y === world?.y
+    ) {
+      return;
+    }
+    this.state.hoveredCell = cell;
+    this.state.hoveredWorld = world;
+    this.emit();
+  }
+
+  addDraftPoint(pt: Point2D): void {
+    if (!this.areWorldPointsUnlocked([pt])) {
+      this.pushToast(
+        "warning",
+        "Sector bloqueado: compra la expansión de terreno en el botón 'Expandir'."
+      );
+      return;
+    }
+    this.state.draftPoints = [...this.state.draftPoints, pt];
+    this.emit();
+  }
+
+  undoDraftPoint(): void {
+    if (this.state.draftPoints.length === 0) return;
+    this.state.draftPoints = this.state.draftPoints.slice(0, -1);
+    this.emit();
+  }
+
+  clearDraft(): void {
+    if (this.state.draftPoints.length === 0) return;
+    this.state.draftPoints = [];
+    this.emit();
+  }
+
+  buySeeds(crop: CropType, quantity: 1 | 5): boolean {
+    const spec = CROP_SPECS[crop];
+    const price = quantity === 5 ? spec.packPrice5 : spec.seedCost;
+    if (this.state.budget < price) {
+      this.pushToast("error", `Saldo insuficiente ($${price} requeridos).`);
+      return false;
+    }
+    this.state.budget = Number((this.state.budget - price).toFixed(2));
+    this.state.seedInventory = {
+      ...this.state.seedInventory,
+      [crop]: this.state.seedInventory[crop] + quantity,
+    };
+    this.state.selectedCrop = crop;
+    this.pushToast("success", `Compraste x${quantity} semillas de ${spec.label} (-$${price}).`);
+    this.emit();
+    return true;
+  }
+
+  unlockSector(sectorId: string): boolean {
+    const sector = this.state.sectors.find((s) => s.id === sectorId);
+    if (!sector || sector.unlocked) return false;
+    if (this.state.budget < sector.cost) {
+      this.pushToast(
+        "error",
+        `Necesitas $${sector.cost} para adquirir '${sector.name}'.`
+      );
+      return false;
+    }
+
+    this.state.budget = Number((this.state.budget - sector.cost).toFixed(2));
+    this.state.sectors = this.state.sectors.map((s) =>
+      s.id === sectorId ? { ...s, unlocked: true } : s
+    );
+
+    const centerCell: GridCoord = {
+      gx: Math.floor((sector.minGx + sector.maxGx) * 0.5),
+      gy: Math.floor((sector.minGy + sector.maxGy) * 0.5),
+    };
+    this.emitEffect("unlock", [centerCell], `¡${sector.name} desbloqueado!`, 0x34d399);
+    this.pushToast("success", `¡Terreno expandido! Ahora posees ${sector.name}.`);
+    this.emit();
+    return true;
+  }
+
+  private setCalculating(active: boolean, label = ""): void {
+    this.state.isCalculating = active;
+    this.state.calculatingLabel = label;
+    this.emit();
+  }
+
+  async loadTerrain(): Promise<void> {
+    this.setCalculating(true, "Cargando modelo topográfico DEM...");
+    try {
+      const terrain = await this.client.getTerrain();
+      this.state.terrain = terrain;
+      this.state.connectionStatus = mapProviderToStatus(terrain.provider);
+      this.rebuildCellLookup();
+      this.state.targetElevationM = Number(
+        ((terrain.min_elevation + terrain.max_elevation) * 0.5).toFixed(1)
+      );
+      if (terrain.provider === "frontend_offline") {
+        this.pushToast(
+          "info",
+          "Modo Web Autónomo activo: motor topográfico DEM ejecutándose en el navegador."
+        );
+      } else {
+        this.pushToast(
+          "success",
+          `Terreno cargado desde IngeTrazo Bridge (${terrain.width}×${terrain.height}, ${terrain.provider}).`
+        );
+      }
+    } finally {
+      this.setCalculating(false);
+    }
+  }
+
+  async resetFarm(): Promise<void> {
+    this.setCalculating(true, "Reiniciando proyecto topográfico...");
+    try {
+      const terrain = await this.client.resetTerrain();
+      this.state.terrain = terrain;
+      this.state.parcels = [];
+      this.state.canals = [];
+      this.state.roads = [];
+      this.state.crops = new Map();
+      this.state.seedInventory = createInitialSeedInventory();
+      this.state.sectors = createInitialSectors();
+      this.state.draftPoints = [];
+      this.state.budget = 2500;
+      this.state.totalRevenue = 0;
+      this.state.harvestCount = 0;
+      this.state.day = 1;
+      this.state.weather = "sunny";
+      this.lastWeatherDay = 1;
+      this.state.lastReport = null;
+      this.state.activeModal = "none";
+      this.state.connectionStatus = mapProviderToStatus(terrain.provider);
+      this.rebuildCellLookup();
+      this.pushToast("info", "Granja y terreno reiniciados.");
+    } finally {
+      this.setCalculating(false);
+    }
+  }
+
+  async toggleConnectionMode(): Promise<void> {
+    if (!this.client.isStandalone) {
+      this.client.setStandaloneMode(true);
+      this.state.connectionStatus = "offline_fallback";
+      this.pushToast("info", "Cambiado a Modo Web Autónomo (100% en navegador).");
+      this.emit();
+      return;
+    }
+    await this.reconnect();
+  }
+
+  async reconnect(): Promise<void> {
+    this.setCalculating(true, "Buscando servidor IngeTrazo Bridge...");
+    try {
+      const health = await this.client.checkHealth();
+      if (health) {
+        this.state.connectionStatus = mapProviderToStatus(health.active_provider);
+        this.pushToast(
+          "success",
+          `Conectado a IngeTrazo Bridge (${health.active_provider}).`
+        );
+      } else {
+        this.state.connectionStatus = "offline_fallback";
+        this.pushToast(
+          "info",
+          "Sin servidor externo detectado. Continuando en Modo Web Autónomo."
+        );
+      }
+    } finally {
+      this.setCalculating(false);
+    }
+  }
+
+  async submitDraft(): Promise<void> {
+    const pts = this.state.draftPoints;
+    const tool = this.state.activeTool;
+
+    if (tool === "parcel") {
+      if (pts.length < 3) {
+        this.pushToast("warning", "Marca al menos 3 vértices para cerrar la parcela.");
+        return;
+      }
+      await this.submitParcel(pts);
+    } else if (tool === "canal") {
+      if (pts.length < 2) {
+        this.pushToast("warning", "Marca al menos 2 puntos (inicio → fin) para el canal.");
+        return;
+      }
+      await this.submitCanal(pts);
+    } else if (tool === "level") {
+      if (pts.length < 3) {
+        this.pushToast("warning", "Marca al menos 3 vértices para definir el área a nivelar.");
+        return;
+      }
+      await this.submitLevelTerrain(pts, this.state.targetElevationM);
+    } else if (tool === "road") {
+      if (pts.length < 2) {
+        this.pushToast("warning", "Marca al menos 2 puntos para el eje del camino rural.");
+        return;
+      }
+      await this.submitRoad(pts);
+    }
+  }
+
+  async submitParcel(polygon: Point2D[], name?: string): Promise<void> {
+    this.setCalculating(true, "Calculando polígono, área y pendientes...");
+    try {
+      const res = await this.client.evaluateParcel({ polygon, name });
+      this.state.connectionStatus = mapProviderToStatus(res.provider);
+      this.state.draftPoints = [];
+
+      if (!res.is_valid) {
+        this.state.lastReport = {
+          title: "Parcela rechazada",
+          provider: res.provider,
+          metrics: [{ label: "Área bruta", value: `${res.area_m2} m²`, tone: "bad" }],
+          warnings: res.validation_errors,
+        };
+        this.state.reportExpanded = true;
+        this.pushToast("error", res.validation_errors[0] ?? "Polígono inválido.");
+        return;
+      }
+
+      const surveyCost = Math.round(Math.max(15, res.area_m2 * 0.02));
+      if (surveyCost > this.state.budget) {
+        this.pushToast("error", `Presupuesto insuficiente para replanteo ($${surveyCost}).`);
+        return;
+      }
+
+      this.state.budget = Number((this.state.budget - surveyCost).toFixed(2));
+      this.state.parcels = [...this.state.parcels, res];
+      for (const c of res.cells) {
+        const cell = this.getCell(c.gx, c.gy);
+        if (cell) cell.parcel_id = res.parcel_id;
+      }
+
+      this.state.lastReport = {
+        title: `Parcela: ${res.name}`,
+        provider: res.provider,
+        metrics: [
+          { label: "Área neta", value: `${res.area_m2} m²`, tone: "good" },
+          { label: "Perímetro", value: `${res.perimeter_m} m` },
+          {
+            label: "Pendiente media",
+            value: `${res.avg_slope_pct}%`,
+            tone: res.avg_slope_pct <= 7 ? "good" : res.avg_slope_pct <= 14 ? "warn" : "bad",
+          },
+          { label: "Replanteo", value: `-$${surveyCost}`, tone: "warn" },
+          { label: "Aptitud", value: res.suitability.toUpperCase(), tone: res.suitability === "optimal" ? "good" : "warn" },
+        ],
+        warnings: [],
+      };
+      this.state.reportExpanded = true;
+      this.pushToast(
+        "success",
+        `${res.name} delimitada (${res.area_m2} m², pendiente ${res.avg_slope_pct}%).`
+      );
+    } finally {
+      this.setCalculating(false);
+    }
+  }
+
+  async submitCanal(polyline: Point2D[]): Promise<void> {
+    this.setCalculating(true, "Analizando perfil hidráulico por gravedad...");
+    try {
+      const res = await this.client.traceCanal({ polyline, flow_rate_lps: 30 });
+      this.state.connectionStatus = mapProviderToStatus(res.provider);
+      this.state.draftPoints = [];
+
+      if (res.construction_cost > this.state.budget) {
+        this.pushToast(
+          "error",
+          `Presupuesto insuficiente ($${res.construction_cost.toFixed(0)} requeridos).`
+        );
+        return;
+      }
+
+      this.state.budget = Number((this.state.budget - res.construction_cost).toFixed(2));
+      this.state.canals = [...this.state.canals, res];
+      for (const c of res.irrigated_cells) {
+        const cell = this.getCell(c.gx, c.gy);
+        if (cell) {
+          cell.irrigated = true;
+          cell.moisture = 0.9;
+        }
+      }
+
+      this.emitEffect(
+        "canal",
+        res.irrigated_cells.slice(0, 12),
+        res.gravity_valid ? "Riego por gravedad" : "Bombeo activo",
+        0x38bdf8
+      );
+
+      this.state.lastReport = {
+        title: "Canal de Riego",
+        provider: res.provider,
+        metrics: [
+          { label: "Longitud", value: `${res.total_length_m} m` },
+          {
+            label: "Pendiente media",
+            value: `${res.avg_slope_pct}%`,
+            tone: res.gravity_valid ? "good" : "bad",
+          },
+          {
+            label: "Hidráulica",
+            value: res.gravity_valid ? "GRAVEDAD OK" : "BOMBEO",
+            tone: res.gravity_valid ? "good" : "bad",
+          },
+          { label: "Tiles irrigados", value: `${res.irrigated_cells.length}`, tone: "good" },
+          { label: "Costo obra", value: `-$${res.construction_cost.toFixed(0)}`, tone: "warn" },
+        ],
+        warnings: res.warnings,
+      };
+      this.state.reportExpanded = true;
+      this.pushToast(
+        res.gravity_valid ? "success" : "warning",
+        res.gravity_valid
+          ? `Canal por gravedad activo (${res.irrigated_cells.length} celdas irrigadas).`
+          : "Canal construido con contrapendiente (requiere bombeo)."
+      );
+    } finally {
+      this.setCalculating(false);
+    }
+  }
+
+  async submitLevelTerrain(polygon: Point2D[], targetElevationM: number): Promise<void> {
+    this.setCalculating(true, "Calculando volúmenes de corte/relleno...");
+    try {
+      const res = await this.client.levelTerrain({
+        polygon,
+        target_elevation_m: targetElevationM,
+      });
+      this.state.connectionStatus = mapProviderToStatus(res.provider);
+      this.state.draftPoints = [];
+
+      if (res.earthwork_cost > this.state.budget) {
+        this.pushToast(
+          "error",
+          `Nivelación excede el presupuesto ($${res.earthwork_cost.toFixed(0)}).`
+        );
+        return;
+      }
+
+      this.state.budget = Number((this.state.budget - res.earthwork_cost).toFixed(2));
+      if (this.state.terrain) {
+        for (const updated of res.updated_cells) {
+          const existing = this.getCell(updated.gx, updated.gy);
+          if (existing) {
+            existing.elevation = updated.elevation;
+            existing.slope_pct = updated.slope_pct;
+            existing.soil_quality = updated.soil_quality;
+            existing.moisture = updated.moisture;
+          }
+        }
+        this.state.terrain.contours = res.contours;
+        const elevs = this.state.terrain.cells.map((c) => c.elevation);
+        this.state.terrain.min_elevation = Math.min(...elevs);
+        this.state.terrain.max_elevation = Math.max(...elevs);
+      }
+
+      this.emitEffect(
+        "level",
+        res.updated_cells.map((c) => ({ gx: c.gx, gy: c.gy })),
+        `-$${res.earthwork_cost.toFixed(0)} (${res.cut_m3.toFixed(0)}m³ / ${res.fill_m3.toFixed(0)}m³)`,
+        0xd97706
+      );
+
+      this.state.lastReport = {
+        title: `Nivelación a ${res.target_elevation_m} m`,
+        provider: res.provider,
+        metrics: [
+          { label: "Vol. Corte", value: `${res.cut_m3} m³` },
+          { label: "Vol. Relleno", value: `${res.fill_m3} m³` },
+          { label: "Balance neto", value: `${res.net_volume_m3} m³` },
+          { label: "Costo obra", value: `-$${res.earthwork_cost.toFixed(0)}`, tone: "warn" },
+        ],
+        warnings: [],
+      };
+      this.state.reportExpanded = true;
+      this.pushToast(
+        "success",
+        `Terreno nivelado a ${res.target_elevation_m} m (-$${res.earthwork_cost.toFixed(0)}).`
+      );
+    } finally {
+      this.setCalculating(false);
+    }
+  }
+
+  async submitRoad(polyline: Point2D[]): Promise<void> {
+    this.setCalculating(true, "Evaluando rasante de camino rural...");
+    try {
+      const res = await this.client.traceRoad({ polyline, width_m: 4.5 });
+      this.state.connectionStatus = mapProviderToStatus(res.provider);
+      this.state.draftPoints = [];
+
+      if (res.construction_cost > this.state.budget) {
+        this.pushToast(
+          "error",
+          `Presupuesto insuficiente para el camino ($${res.construction_cost.toFixed(0)}).`
+        );
+        return;
+      }
+
+      this.state.budget = Number((this.state.budget - res.construction_cost).toFixed(2));
+      this.state.roads = [...this.state.roads, res];
+      for (const c of res.road_cells) {
+        const cell = this.getCell(c.gx, c.gy);
+        if (cell) cell.has_road = true;
+      }
+
+      this.state.lastReport = {
+        title: "Camino Rural",
+        provider: res.provider,
+        metrics: [
+          { label: "Longitud", value: `${res.length_m} m` },
+          {
+            label: "Pendiente máx.",
+            value: `${res.max_slope_pct}%`,
+            tone: res.grade_ok ? "good" : "bad",
+          },
+          {
+            label: "Bono cosecha",
+            value: `+${Math.round((res.logistics_bonus - 1) * 100)}%`,
+            tone: "good",
+          },
+          { label: "Costo obra", value: `-$${res.construction_cost.toFixed(0)}`, tone: "warn" },
+        ],
+        warnings: res.warnings,
+      };
+      this.state.reportExpanded = true;
+      this.pushToast(
+        res.grade_ok ? "success" : "warning",
+        `Camino rural trazado (+${Math.round((res.logistics_bonus - 1) * 100)}% valor cosecha).`
+      );
+    } finally {
+      this.setCalculating(false);
+    }
+  }
+
+  plantCrop(gx: number, gy: number): boolean {
+    if (!this.isCellUnlocked(gx, gy)) {
+      this.pushToast("warning", "Sector bloqueado. Expande tu granja primero.");
+      return false;
+    }
+    const cell = this.getCell(gx, gy);
+    if (!cell) return false;
+    if (!cell.parcel_id) {
+      this.pushToast("warning", "Traza primero una Parcela para poder sembrar aquí.");
+      return false;
+    }
+    if (cell.has_road) {
+      this.pushToast("warning", "No puedes sembrar sobre un camino rural.");
+      return false;
+    }
+    const key = `${gx},${gy}`;
+    if (this.state.crops.has(key)) {
+      this.pushToast("info", "Esta celda ya tiene un cultivo activo.");
+      return false;
+    }
+
+    const spec = CROP_SPECS[this.state.selectedCrop];
+    if (cell.slope_pct > spec.maxSlopePct) {
+      this.pushToast(
+        "warning",
+        `${spec.label} exige pendiente ≤ ${spec.maxSlopePct}% (actual: ${cell.slope_pct}%). Nivela el terreno o usa Vid.`
+      );
+      return false;
+    }
+
+    const stock = this.state.seedInventory[spec.id];
+    if (stock > 0) {
+      this.state.seedInventory = {
+        ...this.state.seedInventory,
+        [spec.id]: stock - 1,
+      };
+    } else {
+      // Quick-buy single seed if player has funds
+      if (this.state.budget < spec.seedCost) {
+        this.pushToast(
+          "error",
+          `Sin stock de ${spec.label} y saldo insuficiente ($${spec.seedCost}).`
+        );
+        return false;
+      }
+      this.state.budget = Number((this.state.budget - spec.seedCost).toFixed(2));
+    }
+
+    const crop: CropInstance = {
+      id: `crop-${gx}-${gy}-${Date.now()}`,
+      gx,
+      gy,
+      cropType: spec.id,
+      progress: 0,
+      stage: 0,
+      hydration: cell.moisture,
+      dryStress: 0,
+      overripeTicks: 0,
+    };
+    const nextCrops = new Map(this.state.crops);
+    nextCrops.set(key, crop);
+    this.state.crops = nextCrops;
+    this.emitEffect("plant", [{ gx, gy }], undefined, spec.color);
+    this.emit();
+    return true;
+  }
+
+  private hasNearbyRoad(gx: number, gy: number): boolean {
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        const neighbor = this.getCell(gx + dx, gy + dy);
+        if (neighbor?.has_road) return true;
+      }
+    }
+    return false;
+  }
+
+  harvestCell(gx: number, gy: number): number {
+    const key = `${gx},${gy}`;
+    const crop = this.state.crops.get(key);
+    if (!crop) return 0;
+
+    if (crop.stage === 4) {
+      // Clear wilted crop
+      const nextCrops = new Map(this.state.crops);
+      nextCrops.delete(key);
+      this.state.crops = nextCrops;
+      this.emitEffect("wilt", [{ gx, gy }], "Retirado (marchito)", 0x78716c);
+      this.pushToast("info", "Cultivo marchito retirado. Traza riego antes de resembrar.");
+      this.emit();
+      return 0;
+    }
+
+    if (crop.stage < 3) {
+      this.pushToast("info", `Cultivo en crecimiento (${Math.round(crop.progress)}%).`);
+      return 0;
+    }
+
+    const spec = CROP_SPECS[crop.cropType];
+    const cell = this.getCell(gx, gy);
+    const roadBonus = this.hasNearbyRoad(gx, gy) ? 1.2 : 1.0;
+    const soilBonus = cell ? 0.85 + cell.soil_quality * 0.3 : 1.0;
+    const payout = Math.round(spec.harvestValue * roadBonus * soilBonus);
+
+    const nextCrops = new Map(this.state.crops);
+    nextCrops.delete(key);
+    this.state.crops = nextCrops;
+    this.state.budget = Number((this.state.budget + payout).toFixed(2));
+    this.state.totalRevenue = Number((this.state.totalRevenue + payout).toFixed(2));
+    this.state.harvestCount += 1;
+
+    this.emitEffect("harvest", [{ gx, gy }], `+$${payout}`, spec.accentColor);
+    this.pushToast(
+      "success",
+      `¡Cosecha de ${spec.label}: +$${payout}${roadBonus > 1 ? " (+20% camino rural)" : ""}!`
+    );
+    this.emit();
+    return payout;
+  }
+
+  harvestAllReady(): number {
+    let total = 0;
+    for (const crop of Array.from(this.state.crops.values())) {
+      if (crop.stage === 3) {
+        total += this.harvestCell(crop.gx, crop.gy);
+      }
+    }
+    return total;
+  }
+
+  stepSimulation(deltaSeconds: number): void {
+    if (this.state.simSpeed === 0 || !this.state.terrain) return;
+    this.tickAccumulator += deltaSeconds * this.state.simSpeed;
+    if (this.tickAccumulator < 1.0) return;
+
+    const steps = Math.floor(this.tickAccumulator);
+    this.tickAccumulator -= steps;
+    let changed = false;
+
+    for (let s = 0; s < steps; s++) {
+      this.state.day += 0.25;
+      changed = true;
+
+      // Rotate weather every 4 in-game days
+      const currentWholeDay = Math.floor(this.state.day);
+      if (currentWholeDay - this.lastWeatherDay >= 4) {
+        this.lastWeatherDay = currentWholeDay;
+        const idx = Math.floor(currentWholeDay / 4) % WEATHER_CYCLE.length;
+        this.state.weather = WEATHER_CYCLE[idx];
+      }
+
+      const weatherInfo = WEATHER_CATALOG[this.state.weather];
+
+      for (const crop of this.state.crops.values()) {
+        if (crop.stage === 4) continue;
+        const cell = this.getCell(crop.gx, crop.gy);
+        const spec = CROP_SPECS[crop.cropType];
+
+        const baseMoisture = cell ? cell.moisture : 0.3;
+        const effectiveMoisture = Math.max(
+          0.05,
+          Math.min(1.0, baseMoisture + weatherInfo.moistureDelta)
+        );
+        crop.hydration = effectiveMoisture;
+
+        if (crop.stage === 3) {
+          // Ripe crop slowly wilts if left unharvested for too long in dry conditions
+          crop.overripeTicks += this.state.weather === "dry" ? 1.5 : 0.7;
+          if (crop.overripeTicks >= spec.wiltToleranceTicks * 2.4) {
+            crop.stage = 4;
+            this.emitEffect("wilt", [{ gx: crop.gx, gy: crop.gy }], "Marchito", 0x92400e);
+          }
+          continue;
+        }
+
+        if (effectiveMoisture < spec.waterNeed * 0.75) {
+          crop.dryStress += 1;
+          if (crop.dryStress >= spec.wiltToleranceTicks) {
+            crop.stage = 4;
+            this.emitEffect("wilt", [{ gx: crop.gx, gy: crop.gy }], "¡Sin riego!", 0x92400e);
+            continue;
+          }
+        } else {
+          crop.dryStress = Math.max(0, crop.dryStress - 1.5);
+        }
+
+        const waterFactor = effectiveMoisture >= spec.waterNeed ? 1.35 : 0.45;
+        const soilFactor = cell ? 0.7 + cell.soil_quality * 0.5 : 1.0;
+        const increment =
+          (100 / spec.growthTicks) * waterFactor * soilFactor * weatherInfo.growthMult;
+
+        crop.progress = Math.min(100, crop.progress + increment);
+        if (crop.progress >= 100) crop.stage = 3;
+        else if (crop.progress >= 60) crop.stage = 2;
+        else if (crop.progress >= 25) crop.stage = 1;
+        else crop.stage = 0;
+      }
+    }
+
+    if (changed) {
+      this.emit();
+    }
+  }
+}
