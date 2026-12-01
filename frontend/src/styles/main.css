@@ -286,7 +286,7 @@ body,
 .report-float,
 .inspector-float {
   position: absolute;
-  bottom: 132px;
+  bottom: 152px;
   right: 12px;
   width: 285px;
   background: var(--bg-panel);
@@ -365,7 +365,7 @@ body,
   gap: 6px;
 }
 
-.mat-chip span {
+.mat-chip span:not(.crop-dot-sm) {
   flex: 1;
 }
 
