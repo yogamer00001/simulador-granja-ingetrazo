@@ -1,0 +1,5 @@
+{
+  "version": "1.0",
+  "description": "Lista de tus modelos 3D (.glb / .gltf) exportados desde IngeTrazo. Coloca tus archivos en esta carpeta (frontend/public/mis-modelos/) y añádelos aquí para que aparezcan automáticamente al abrir el juego.",
+  "models": []
+}

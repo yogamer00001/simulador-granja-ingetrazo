@@ -10,6 +10,7 @@ export type CropType = "wheat" | "corn" | "sunflower" | "vineyard" | "tomato";
 
 export type ToolMode =
   | "inspect"
+  | "place_model"
   | "parcel"
   | "canal"
   | "level"
@@ -18,6 +19,155 @@ export type ToolMode =
   | "harvest";
 
 export type WeatherType = "sunny" | "cloudy" | "rainy" | "dry";
+
+export type CameraPreset = "isometric" | "perspective" | "top";
+
+export type BuildingRole =
+  | "barn"
+  | "silo"
+  | "greenhouse"
+  | "house"
+  | "reservoir"
+  | "terrain"
+  | "custom";
+
+export interface RoleMeta {
+  id: BuildingRole;
+  label: string;
+  shortLabel: string;
+  description: string;
+  accentHex: string;
+}
+
+export const BUILDING_ROLES: Record<BuildingRole, RoleMeta> = {
+  barn: {
+    id: "barn",
+    label: "Granero / Almacén",
+    shortLabel: "Granero",
+    description: "Almacena cosechas según el volumen real (m³) del modelo.",
+    accentHex: "#ef4444",
+  },
+  silo: {
+    id: "silo",
+    label: "Silo de Granos",
+    shortLabel: "Silo",
+    description: "Alta densidad de almacenamiento (2.5× volumen m³) y conservación.",
+    accentHex: "#94a3b8",
+  },
+  greenhouse: {
+    id: "greenhouse",
+    label: "Invernadero",
+    shortLabel: "Invernadero",
+    description: "Protege cultivos en su radio del clima seco y acelera crecimiento.",
+    accentHex: "#38bdf8",
+  },
+  house: {
+    id: "house",
+    label: "Casa / Sede Agrícola",
+    shortLabel: "Casa",
+    description: "Centro operativo de la granja y referencia catastral.",
+    accentHex: "#f59e0b",
+  },
+  reservoir: {
+    id: "reservoir",
+    label: "Reservorio / Bombeo",
+    shortLabel: "Reservorio",
+    description: "Irriga automáticamente las celdas circundantes según su volumen.",
+    accentHex: "#0ea5e9",
+  },
+  terrain: {
+    id: "terrain",
+    label: "Terreno / Obra Civil",
+    shortLabel: "Terreno",
+    description: "Muro de contención, puente, terraza o entorno modelado en IngeTrazo.",
+    accentHex: "#84cc16",
+  },
+  custom: {
+    id: "custom",
+    label: "Estructura Libre",
+    shortLabel: "Estructura",
+    description: "Edificación personalizada con metrado real de materiales y zapata.",
+    accentHex: "#a855f7",
+  },
+};
+
+export type MaterialCategory =
+  | "concrete"
+  | "brick"
+  | "stone"
+  | "wood"
+  | "steel"
+  | "glass"
+  | "earth"
+  | "generic";
+
+export interface MaterialTakeoffItem {
+  rawName: string;
+  category: MaterialCategory;
+  categoryLabel: string;
+  areaM2: number;
+  unitCostPerM2: number;
+  subtotalCost: number;
+  durability: number;
+  swatchHex: string;
+}
+
+export interface ModelMetrics {
+  widthM: number;
+  depthM: number;
+  heightM: number;
+  footprintM2: number;
+  surfaceAreaM2: number;
+  volumeM3: number;
+  triangleCount: number;
+  meshCount: number;
+  materials: MaterialTakeoffItem[];
+  structureCost: number;
+  durabilityScore: number; // 0..100
+  glassRatio: number; // 0..1
+  concreteRatio: number; // 0..1
+}
+
+export interface ImportedModelAsset {
+  id: string;
+  name: string;
+  fileName: string;
+  sourceKind: "reference_box" | "manifest_glb" | "uploaded_glb";
+  /** Object URL or relative path under ./mis-modelos/ for GLTFLoader */
+  url?: string;
+  /** Reference box dimensions when sourceKind === "reference_box" */
+  referenceBoxDims?: { w: number; h: number; d: number; color: string };
+  zUp: boolean;
+  role: BuildingRole;
+  metrics: ModelMetrics;
+}
+
+export interface SlopeFoundationResult {
+  baseElevationM: number;
+  minGroundElevationM: number;
+  maxGroundElevationM: number;
+  slopePct: number;
+  plinthHeightM: number;
+  concreteVolumeM3: number;
+  foundationCost: number;
+}
+
+export interface PlacedBuilding {
+  instanceId: string;
+  assetId: string;
+  name: string;
+  role: BuildingRole;
+  worldX: number;
+  worldY: number;
+  rotationY: number; // radians
+  foundation: SlopeFoundationResult;
+  structureCost: number;
+  totalCost: number;
+  storageBonus: number;
+  irrigationRadiusM: number;
+  greenhouseRadiusM: number;
+  metrics: ModelMetrics;
+}
 
 export type ConnectionStatus =
   | "connecting"
@@ -173,9 +323,8 @@ export interface CropSpec {
   waterNeed: number;
   growthTicks: number;
   wiltToleranceTicks: number;
-  color: number;
-  accentColor: number;
-  badgeColor: string;
+  color: string;
+  accentColor: string;
 }
 
 export const CROP_SPECS: Record<CropType, CropSpec> = {
@@ -190,9 +339,8 @@ export const CROP_SPECS: Record<CropType, CropSpec> = {
     waterNeed: 0.42,
     growthTicks: 16,
     wiltToleranceTicks: 16,
-    color: 0xeab308,
-    accentColor: 0xfef08a,
-    badgeColor: "#eab308",
+    color: "#eab308",
+    accentColor: "#fef08a",
   },
   corn: {
     id: "corn",
@@ -205,9 +353,8 @@ export const CROP_SPECS: Record<CropType, CropSpec> = {
     waterNeed: 0.62,
     growthTicks: 22,
     wiltToleranceTicks: 12,
-    color: 0x22c55e,
-    accentColor: 0xfde047,
-    badgeColor: "#22c55e",
+    color: "#22c55e",
+    accentColor: "#fde047",
   },
   sunflower: {
     id: "sunflower",
@@ -220,9 +367,8 @@ export const CROP_SPECS: Record<CropType, CropSpec> = {
     waterNeed: 0.35,
     growthTicks: 20,
     wiltToleranceTicks: 20,
-    color: 0xf59e0b,
-    accentColor: 0xfef08a,
-    badgeColor: "#f59e0b",
+    color: "#f59e0b",
+    accentColor: "#fef08a",
   },
   vineyard: {
     id: "vineyard",
@@ -235,9 +381,8 @@ export const CROP_SPECS: Record<CropType, CropSpec> = {
     waterNeed: 0.38,
     growthTicks: 28,
     wiltToleranceTicks: 18,
-    color: 0x9333ea,
-    accentColor: 0xd8b4fe,
-    badgeColor: "#a855f7",
+    color: "#9333ea",
+    accentColor: "#d8b4fe",
   },
   tomato: {
     id: "tomato",
@@ -250,9 +395,8 @@ export const CROP_SPECS: Record<CropType, CropSpec> = {
     waterNeed: 0.7,
     growthTicks: 24,
     wiltToleranceTicks: 10,
-    color: 0xef4444,
-    accentColor: 0xfca5a5,
-    badgeColor: "#ef4444",
+    color: "#ef4444",
+    accentColor: "#fca5a5",
   },
 };
 
@@ -262,11 +406,10 @@ export interface CropInstance {
   gy: number;
   cropType: CropType;
   progress: number; // 0..100
-  /** 0: semilla, 1: brote, 2: crecimiento, 3: maduro, 4: marchito */
   stage: 0 | 1 | 2 | 3 | 4;
-  hydration: number; // 0..1
-  dryStress: number; // accumulates when moisture < waterNeed
-  overripeTicks: number; // accumulates when sitting unharvested at stage 3
+  hydration: number;
+  dryStress: number;
+  overripeTicks: number;
 }
 
 export interface LandSector {
@@ -295,18 +438,11 @@ export const WEATHER_CATALOG: Record<WeatherType, WeatherInfo> = {
   dry: { type: "dry", label: "Seco", moistureDelta: -0.08, growthMult: 0.85 },
 };
 
-export interface VisualEffectEvent {
-  id: number;
-  kind: "harvest" | "level" | "plant" | "canal" | "unlock" | "wilt";
-  cells: GridCoord[];
-  text?: string;
-  color?: number;
-}
-
 export interface LayerToggles {
   contours: boolean;
   slopeMap: boolean;
   irrigation: boolean;
+  grid: boolean;
 }
 
 export interface ToastMessage {
@@ -330,9 +466,24 @@ export interface FarmState {
   crops: Map<string, CropInstance>;
   seedInventory: Record<CropType, number>;
   sectors: LandSector[];
+  /** Library of user's IngeTrazo GLB/GLTF models + geometric reference test boxes */
+  modelLibrary: ImportedModelAsset[];
+  /** Currently selected asset to place in 3D */
+  activeAssetId: string | null;
+  /** Draft imported asset open in the role-assignment modal before adding to library */
+  pendingImportAsset: ImportedModelAsset | null;
+  /** Placed 3D structures on the farm */
+  buildings: PlacedBuilding[];
+  /** Selected placed building for CAD inspection/demolition */
+  selectedBuildingId: string | null;
+  placementRotationDeg: number;
+  snapToGrid: boolean;
+  cameraPreset: CameraPreset;
+  cameraPresetNonce: number;
   budget: number;
   totalRevenue: number;
   harvestCount: number;
+  storageCapacity: number;
   day: number;
   weather: WeatherType;
   simSpeed: 0 | 1 | 2;
@@ -343,7 +494,7 @@ export interface FarmState {
   hoveredCell: TerrainCell | null;
   hoveredWorld: Point2D | null;
   layers: LayerToggles;
-  activeModal: "none" | "shop" | "expand";
+  activeModal: "none" | "shop" | "expand" | "models" | "import_review";
   reportExpanded: boolean;
   connectionStatus: ConnectionStatus;
   isCalculating: boolean;
